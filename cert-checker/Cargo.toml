@@ -1,0 +1,15 @@
+[package]
+name = "cert-checker"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+eframe = "=0.31.1"
+egui_extras = "=0.31.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+x509-parser = "0.18.1"
+sha2 = "0.10"
+
+[profile.release]
+strip = true
+opt-level = "s"

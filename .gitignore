@@ -1,0 +1,16 @@
+# Rust 编译产物
+cert-checker/target/
+**/*.rlib
+**/*.rmeta
+**/*.d
+**/*.pdb
+
+# 系统/编辑器
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# WorkBuddy 工作区数据（保留但不纳入版本控制）
+.workbuddy/
