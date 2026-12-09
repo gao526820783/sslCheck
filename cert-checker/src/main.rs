@@ -133,11 +133,15 @@ mod theme {
 }
 
 fn main() -> eframe::Result<()> {
+    // 应用图标随 exe 内嵌，不依赖外部文件
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+        .expect("内置图标解析失败");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("证书批量检测工具")
             .with_inner_size([1240.0, 800.0])
-            .with_min_inner_size([960.0, 620.0]),
+            .with_min_inner_size([960.0, 620.0])
+            .with_icon(std::sync::Arc::new(icon)),
         ..Default::default()
     };
     eframe::run_native(

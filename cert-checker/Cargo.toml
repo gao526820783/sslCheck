@@ -10,6 +10,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 x509-parser = "0.18.1"
 sha2 = "0.10"
 
+[build-dependencies]
+embed-resource = "3.0"
+
 [profile.release]
 strip = true
 opt-level = "s"
