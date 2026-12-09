@@ -1,14 +1,13 @@
 //! 证书探测核心：对每个 (IP, 域名) 建立带 SNI 的 TLS 连接，
 //! 抓取服务端证书并解析，判定过期 / SAN / 一致性等问题。
 
-use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, SignatureScheme, StreamOwned};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use sha2::{Digest, Sha256};
 use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -20,6 +19,8 @@ pub enum Status {
     Ok,
     /// 已过期
     Expired,
+    /// 尚未生效（notBefore 在当前时间之后）
+    NotYetValid,
     /// 即将过期（默认 30 天内）
     ExpiringSoon,
     /// SAN 不包含目标域名（或通配符不匹配）
@@ -35,6 +36,7 @@ impl Status {
         match self {
             Status::Ok => "正常",
             Status::Expired => "已过期",
+            Status::NotYetValid => "尚未生效",
             Status::ExpiringSoon => "即将过期",
             Status::SanMismatch => "SAN 不匹配",
             Status::Unreachable => "无法连接",
@@ -49,8 +51,9 @@ pub struct CertInfo {
     pub cn: String,
     pub issuer: String,
     pub serial: String,
-    #[allow(dead_code)]
     pub not_before: String,
+    /// notBefore 的 Unix 秒级时间戳，用于判断证书是否尚未生效
+    pub not_before_ts: i64,
     pub not_after: String,
     pub days_left: i64,
     pub san: Vec<String>,
@@ -75,6 +78,8 @@ pub struct DomainGroup {
     pub results: Vec<CheckResult>,
     /// 该域名下证书指纹不一致的说明（若有）
     pub inconsistency: Option<String>,
+    /// 本次检测使用的过期预警阈值（「剩余」列着色用）
+    pub warn_days: i64,
 }
 
 /// 抓取服务端证书的 verifier：跳过校验，只把 leaf 证书 DER 存下来
@@ -173,9 +178,11 @@ fn parse_cert(der: &[u8]) -> Option<CertInfo> {
     let serial = format!("{:X}", cert.serial);
 
     let not_before = cert.validity().not_before.to_string();
+    let not_before_ts = cert.validity().not_before.timestamp();
     let not_after = cert.validity().not_after.to_string();
-    // timestamp() 返回秒，换算成天
-    let days_left = (cert.validity().not_after.timestamp() - now_secs()) / 86400;
+    // timestamp() 返回秒，换算成天；用 div_euclid 向下取整，
+    // 否则刚过期不足 1 天的证书会被截断成 0 天，漏判为「未过期」
+    let days_left = (cert.validity().not_after.timestamp() - now_secs()).div_euclid(86400);
 
     let mut san = Vec::new();
     for ext in cert.extensions() {
@@ -197,6 +204,7 @@ fn parse_cert(der: &[u8]) -> Option<CertInfo> {
         issuer,
         serial,
         not_before,
+        not_before_ts,
         not_after,
         days_left,
         san,
@@ -276,26 +284,41 @@ pub fn check_one(target: &str, domain: &str, default_port: u16, timeout_ms: u64,
         Err(e) => return CheckResult { detail: format!("域名无效: {:?}", e), ..result },
     };
 
-    let conn = match ClientConnection::new(Arc::new(config), server_name) {
+    let mut conn = match ClientConnection::new(Arc::new(config), server_name) {
         Ok(c) => c,
         Err(e) => return CheckResult { detail: format!("TLS 初始化失败: {:?}", e), ..result },
     };
 
-    let stream = match TcpStream::connect_timeout(&addr, timeout) {
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
         Ok(s) => s,
         Err(e) => return CheckResult { detail: format!("连接失败: {}", e), ..result },
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let mut tls = StreamOwned::new(conn, stream);
-    // 读一个字节以驱动握手；握手完成后证书已被 verifier 捕获
-    let mut buf = [0u8; 1];
-    let _ = tls.read(&mut buf);
+    // 只驱动握手，握手完成即停：握手完成后证书已被 verifier 捕获。
+    // 不再额外 read 等待应用数据，否则每个组合都要白等满超时。
+    let mut handshake_err = None;
+    while conn.is_handshaking() {
+        match conn.complete_io(&mut stream) {
+            Ok((0, 0)) => break, // 无进展，避免空转
+            Ok(_) => {}
+            Err(e) => {
+                handshake_err = Some(e);
+                break;
+            }
+        }
+    }
 
     let der = match captured.lock().unwrap().clone() {
         Some(d) => d,
-        None => return CheckResult { detail: "握手未完成，未取得证书".into(), ..result },
+        None => {
+            let detail = match handshake_err {
+                Some(e) => format!("握手失败: {}", e),
+                None => "握手未完成，未取得证书".to_string(),
+            };
+            return CheckResult { detail, ..result };
+        }
     };
 
     let cert = match parse_cert(&der) {
@@ -303,22 +326,37 @@ pub fn check_one(target: &str, domain: &str, default_port: u16, timeout_ms: u64,
         None => return CheckResult { detail: "证书解析失败".into(), ..result },
     };
 
+    // 老证书可能没有 SAN 扩展，此时回退到 CN 判断
+    let covered = if cert.san.is_empty() {
+        san_covers(std::slice::from_ref(&cert.cn), domain)
+    } else {
+        san_covers(&cert.san, domain)
+    };
+    let cn_note = if cert.san.is_empty() { "（无 SAN 扩展，按 CN 匹配）" } else { "" };
+
     // 判定状态
     let mut status = Status::Ok;
     let detail: String;
 
-    if cert.days_left < 0 {
+    if cert.not_before_ts > now_secs() {
+        status = Status::NotYetValid;
+        detail = format!("尚未生效，{} 起生效", cert.not_before);
+    } else if cert.days_left < 0 {
         status = Status::Expired;
         detail = format!("已过期 {} 天", -cert.days_left);
-    } else if !san_covers(&cert.san, domain) {
+    } else if !covered {
         // SAN 不匹配优先于「即将过期」提示，更准确反映问题
         status = Status::SanMismatch;
-        detail = format!("SAN 不含 {}（实际: {}）", domain, cert.san.join(", "));
+        detail = if cert.san.is_empty() {
+            format!("CN 不含 {}（实际: {}）{}", domain, cert.cn, cn_note)
+        } else {
+            format!("SAN 不含 {}（实际: {}）", domain, cert.san.join(", "))
+        };
     } else if cert.days_left <= warn_days {
         status = Status::ExpiringSoon;
-        detail = format!("剩余 {} 天", cert.days_left);
+        detail = format!("剩余 {} 天{}", cert.days_left, cn_note);
     } else {
-        detail = format!("剩余 {} 天", cert.days_left);
+        detail = format!("剩余 {} 天{}", cert.days_left, cn_note);
     }
 
     CheckResult { status, cert: Some(cert), detail, ..result }
@@ -347,13 +385,14 @@ pub fn check_all(
             results.push(check_one(target, d, port, timeout_ms, warn_days));
         }
 
-        // 找出有效证书中出现次数最多的指纹；不同的标记为不一致
-        let mut fingerprints: Vec<(String, String)> = Vec::new(); // (fingerprint, target)
+        // 找出「证书确实覆盖该域名」的节点中出现次数最多的指纹；不同的标记为不一致。
+        // SAN 不匹配的节点拿到的是服务端默认证书，不参与基准，
+        // 否则默认证书占多数时会把唯一配置正确的节点误判为不一致。
+        let mut fingerprints: Vec<String> = Vec::new();
         for r in &results {
             if let Some(c) = &r.cert {
-                // 已过期的不作为基准
-                if r.status != Status::Expired {
-                    fingerprints.push((c.fingerprint.clone(), r.target.clone()));
+                if matches!(r.status, Status::Ok | Status::ExpiringSoon) {
+                    fingerprints.push(c.fingerprint.clone());
                 }
             }
         }
@@ -362,39 +401,64 @@ pub fn check_all(
         if fingerprints.len() >= 2 {
             use std::collections::HashMap;
             let mut counts: HashMap<&str, usize> = HashMap::new();
-            for (fp, _) in &fingerprints {
-                *counts.entry(fp).or_insert(0) += 1;
+            for fp in &fingerprints {
+                *counts.entry(fp.as_str()).or_insert(0) += 1;
             }
-            let majority = counts.iter().max_by_key(|(_, n)| **n).map(|(fp, _)| *fp);
-            if let Some(majority) = majority {
-                let mut outliers = Vec::new();
+            let max = counts.values().copied().max().unwrap_or(0);
+            let mut top: Vec<&str> = counts
+                .iter()
+                .filter(|(_, n)| **n == max)
+                .map(|(fp, _)| *fp)
+                .collect();
+            top.sort_unstable(); // 保证提示文案顺序稳定
+            if top.len() > 1 {
+                // 平票：无法判定基准，不标记任何节点，避免随机结果与误报
+                inconsistency = Some(format!(
+                    "该域名下存在 {} 种证书且数量并列（各 {} 个节点），无法判定基准，请人工确认",
+                    top.len(),
+                    max
+                ));
+            } else if let Some(majority) = top.first().copied() {
+                // (target, serial, 指纹前 8 位)
+                let mut outliers: Vec<(String, String, String)> = Vec::new();
                 for r in &mut results {
                     if let Some(c) = &r.cert {
-                        if r.status != Status::Expired && c.fingerprint != majority {
-                            // 不覆盖 SAN 的情况已有专门状态，这里只标记证书不同
-                            if r.status == Status::Ok || r.status == Status::ExpiringSoon {
-                                r.status = Status::Inconsistent;
-                                outliers.push(format!("{} ({})", r.target, c.serial));
-                            }
+                        // 只标记证书覆盖该域名、但指纹与多数不同的节点；
+                        // 过期 / SAN 不匹配 / 无法连接已有专门状态
+                        if matches!(r.status, Status::Ok | Status::ExpiringSoon)
+                            && c.fingerprint != majority
+                        {
+                            r.status = Status::Inconsistent;
+                            // 状态被覆盖，detail 里补上剩余天数，避免丢失「即将过期」信号
+                            r.detail = format!("证书与其他节点不同；剩余 {} 天", c.days_left);
+                            outliers.push((
+                                r.target.clone(),
+                                c.serial.clone(),
+                                c.fingerprint[..8.min(c.fingerprint.len())].to_string(),
+                            ));
                         }
                     }
                 }
                 if !outliers.is_empty() {
                     inconsistency = Some(format!(
                         "{} 的证书与其他节点不同（多数指纹 {}…，异类指纹 {}…）",
-                        outliers.join("、"),
-                        &majority[..8.min(majority.len())],
-                        &fingerprints
+                        outliers
                             .iter()
-                            .find(|(fp, t)| outliers.iter().any(|o| o.starts_with(t.as_str())) && fp != majority)
-                            .map(|(fp, _)| fp[..8.min(fp.len())].to_string())
-                            .unwrap_or_else(|| "?".into())
+                            .map(|(t, s, _)| format!("{} ({})", t, s))
+                            .collect::<Vec<_>>()
+                            .join("、"),
+                        &majority[..8.min(majority.len())],
+                        outliers
+                            .iter()
+                            .map(|(_, _, fp)| fp.as_str())
+                            .collect::<Vec<_>>()
+                            .join("、")
                     ));
                 }
             }
         }
 
-        groups.push(DomainGroup { domain: d.to_string(), results, inconsistency });
+        groups.push(DomainGroup { domain: d.to_string(), results, inconsistency, warn_days });
     }
 
     groups
